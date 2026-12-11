@@ -5,27 +5,33 @@
  * GET parameters accepted
  * ─────────────────────────────────────────────────────────────────
  *  search       string   Text / mobile / numeric-code query
- *  gender       int      0 = girl, 1 = boy, '' = all
+ *  mode         string   'mobile' = the query came from the mobile-number box: search mobile columns only
+ *  gender      int      0 = girl, 1 = boy, '' = all
  *  sort_by      string   column to sort: id|name|birth_year|city  (default: registration_no)
  *  sort_dir     string   ASC | DESC  (default: ASC, birth year then serial)
  *  shortlisted  int      1 = only shortlisted profiles
- *  page         int      pagination page (default: 1)
+ *  offset       int      rows to skip (default: 0)
+ *  limit        int      rows to return, 1–100 (default: 30)
  *
  * Returns AJAX partial-HTML  <tr> rows for the results tbody.
+ * Response headers:
+ *  X-Has-More     1 | 0   another chunk exists after this one
+ *  X-Total-Count  int     total matching rows (only sent when offset = 0)
  */
 
 require_once 'includes/db.php';
 require_once 'includes/transliteration.php';
 require_once 'includes/format-helpers.php';
+require_once 'includes/sort-helper.php';
 
 header('Content-Type: text/html; charset=utf-8');
 
 $conn        = getDB();
 $rawSearch   = trim($_GET['search']   ?? '');
+$mobileMode  = ($_GET['mode'] ?? '') === 'mobile';
 $shortlisted = isset($_GET['shortlisted']) && $_GET['shortlisted'] === '1';
-$page        = max(1, (int)($_GET['page'] ?? 1));
-$perPage     = 50;
-$offset      = ($page - 1) * $perPage;
+$offset      = max(0, (int)($_GET['offset'] ?? 0));
+$limit       = max(1, min(100, (int)($_GET['limit'] ?? 30)));
 
 // ── FILTER PARAMS ─────────────────────────────────────────────────
 
@@ -33,16 +39,8 @@ $offset      = ($page - 1) * $perPage;
 $genderParam = $_GET['gender'] ?? '';
 $genderFilter = in_array($genderParam, ['1', '2'], true) ? (int)$genderParam : null;
 
-// Sort
-$allowedSortCols = [
-    'id', 'name', 'birth_year', 'city', 'registration_no',
-    'salary', 'height', 'weight', 'education', 'gender', 'shortlisted', 'jaat',
-    'varn', 'chashma', 'aahar', 'rashi', 'nadi'
-];
-$sortBy  = in_array($_GET['sort_by'] ?? '', $allowedSortCols, true)
-           ? $_GET['sort_by']
-           : 'registration_no';
-$sortDir = strtoupper($_GET['sort_dir'] ?? ($sortBy === 'registration_no' ? 'ASC' : 'DESC')) === 'ASC' ? 'ASC' : 'DESC';
+// Sort (same rules as index.php, see includes/sort-helper.php)
+[$sortBy, $sortDir] = resolveProfileSort($_GET);
 
 // ── SMART SEARCH PARSING ──────────────────────────────────────────
 
@@ -54,8 +52,9 @@ $birthYearFilter = null;
 
 if ($rawSearch !== '') {
     $digitsOnly = preg_replace('/[^0-9]/', '', $rawSearch);
-    if (strlen($digitsOnly) >= 7) {
-        // Looks like a phone number
+    if (($mobileMode && $digitsOnly !== '') || strlen($digitsOnly) >= 7) {
+        // Typed in the mobile-number box (any length, so "020" is not read as the
+        // gender+year code), or 7+ digits in the main box: search mobile numbers only
         $mobileSearch = true;
     } else {
         $numericParsed = parseNumericSearch($rawSearch);
@@ -90,8 +89,11 @@ if ($genderFilter !== null) {
 }
 
 if ($mobileSearch) {
-    $like = "%{$rawSearch}%";
-    $whereClauses[] = '(mobile_no LIKE ? OR mobile LIKE ?)';
+    // Compare digits only on both sides, so "98765 43210", "98765-43210" and "+91 9876543210"
+    // match whichever way the number was typed or stored
+    $like = "%{$digitsOnly}%";
+    $whereClauses[] = "(REPLACE(REPLACE(REPLACE(mobile_no, ' ', ''), '-', ''), '+', '') LIKE ?
+                     OR REPLACE(REPLACE(REPLACE(mobile,    ' ', ''), '-', ''), '+', '') LIKE ?)";
     $params[]        = $like;
     $params[]        = $like;
     $types          .= 'ss';
@@ -103,9 +105,18 @@ if ($mobileSearch) {
         $params[]        = $numGenderFilter;
         $types          .= 'i';
     }
-    $whereClauses[] = 'birth_year = ?';
-    $params[]        = $birthYearFilter;
-    $types          .= 's';
+    // birth_year is stored in mixed forms: "95", "1995", or "5" (leading zero lost in a spreadsheet).
+    // Match every form of the same year; exact values keep the birth_year index usable.
+    $yearForms = array_values(array_unique(array_filter([
+        $birthYearFilter,                    // "95" / "05"
+        resolveFullYear($birthYearFilter),   // "1995" / "2005"
+        ltrim($birthYearFilter, '0'),        // "5" (empty for "00", dropped by array_filter)
+    ], 'strlen')));
+    $whereClauses[] = 'birth_year IN (' . implode(',', array_fill(0, count($yearForms), '?')) . ')';
+    foreach ($yearForms as $form) {
+        $params[] = $form;
+        $types   .= 's';
+    }
 
 } elseif (!empty($searchTerms)) {
     $termClauses = [];
@@ -123,89 +134,17 @@ if ($mobileSearch) {
 $whereSQL = 'WHERE ' . implode(' AND ', $whereClauses);
 
 // Safe column + direction (validated above)
-switch ($sortBy) {
-    case 'height':
-        $orderSQL = "ORDER BY (height_ft = 0), (height_ft * 12 + height_in) {$sortDir}, id DESC";
-        break;
-    case 'salary':
-        if ($sortDir === 'ASC') {
-            $orderSQL = "ORDER BY (salary = 0 OR salary IS NULL), salary ASC, id DESC";
-        } else {
-            $orderSQL = "ORDER BY salary DESC, id DESC";
-        }
-        break;
-    case 'birth_year':
-        $yearNormSQL = "CASE
-            WHEN birth_year IS NULL OR birth_year = '' OR birth_year = '0' THEN 0
-            WHEN CAST(birth_year AS UNSIGNED) <= 30 THEN 2000 + CAST(birth_year AS UNSIGNED)
-            WHEN CAST(birth_year AS UNSIGNED) < 100 THEN 1900 + CAST(birth_year AS UNSIGNED)
-            ELSE CAST(birth_year AS UNSIGNED)
-        END";
-        if ($sortDir === 'ASC') {
-            $orderSQL = "ORDER BY ({$yearNormSQL} = 0) ASC, {$yearNormSQL} ASC, id DESC";
-        } else {
-            $orderSQL = "ORDER BY ({$yearNormSQL} = 0) ASC, {$yearNormSQL} DESC, id DESC";
-        }
-        break;
-    case 'weight':
-        if ($sortDir === 'ASC') {
-            $orderSQL = "ORDER BY (weight = 0 OR weight IS NULL), weight ASC, id DESC";
-        } else {
-            $orderSQL = "ORDER BY weight DESC, id DESC";
-        }
-        break;
-    case 'name':
-        $orderSQL = "ORDER BY (name = '' OR name IS NULL), name {$sortDir}, id DESC";
-        break;
-    case 'city':
-        $orderSQL = "ORDER BY (city = '' OR city IS NULL), city {$sortDir}, id DESC";
-        break;
-    case 'education':
-        $orderSQL = "ORDER BY (education = '' OR education IS NULL), education {$sortDir}, id DESC";
-        break;
-    case 'registration_no':
-        $orderSQL = "ORDER BY
-            CASE WHEN registration_no REGEXP '^[0-9]{4}[.][0-9]+$' THEN 0 ELSE 1 END ASC,
-            CAST(SUBSTRING_INDEX(registration_no, '.', 1) AS UNSIGNED) {$sortDir},
-            CAST(SUBSTRING_INDEX(registration_no, '.', -1) AS UNSIGNED) {$sortDir},
-            id {$sortDir}";
-        break;
-    case 'gender':
-        $orderSQL = "ORDER BY gender {$sortDir}, id DESC";
-        break;
-    case 'shortlisted':
-        $orderSQL = "ORDER BY shortlisted {$sortDir}, id DESC";
-        break;
-    case 'jaat':
-        $orderSQL = "ORDER BY (jaat = '' OR jaat IS NULL), jaat {$sortDir}, id DESC";
-        break;
-    case 'varn':
-        $orderSQL = "ORDER BY (
-            CASE
-                WHEN varn IS NULL OR varn = '' THEN 99
-                WHEN LOWER(TRIM(varn)) IN ('gora', 'गोरा') THEN 1
-                WHEN LOWER(TRIM(varn)) IN ('gahu', 'गहू', 'गव्हाळ') THEN 2
-                WHEN LOWER(TRIM(varn)) IN ('sawala', 'सावळा') THEN 3
-                ELSE 99
-            END
-        ) ASC, id DESC";
-        break;
-    case 'chashma':
-        $orderSQL = "ORDER BY chashma {$sortDir}, id DESC";
-        break;
-    case 'aahar':
-        $orderSQL = "ORDER BY (aahar = '' OR aahar IS NULL), aahar {$sortDir}, id DESC";
-        break;
-    case 'rashi':
-        $orderSQL = "ORDER BY (rashi = '' OR rashi IS NULL), rashi {$sortDir}, id DESC";
-        break;
-    case 'nadi':
-        $orderSQL = "ORDER BY (nadi = '' OR nadi IS NULL), nadi {$sortDir}, id DESC";
-        break;
-    case 'id':
-    default:
-        $orderSQL = "ORDER BY id {$sortDir}";
-        break;
+$orderSQL = buildProfileOrderSQL($sortBy, $sortDir);
+
+// Total matches: only needed on the first chunk (the client keeps it)
+$totalCount = null;
+if ($offset === 0) {
+    $countStmt = $conn->prepare("SELECT COUNT(*) AS c FROM profiles {$whereSQL}");
+    if (!empty($params)) {
+        $countStmt->bind_param($types, ...$params);
+    }
+    $countStmt->execute();
+    $totalCount = (int)$countStmt->get_result()->fetch_assoc()['c'];
 }
 
 $sql = "
@@ -219,7 +158,8 @@ $sql = "
     LIMIT  ? OFFSET ?
 ";
 
-$params[] = $perPage;
+// Fetch one extra row to know whether another chunk exists, without a second query
+$params[] = $limit + 1;
 $params[] = $offset;
 $types   .= 'ii';
 
@@ -233,6 +173,16 @@ $result = $stmt->get_result();
 $rows = [];
 while ($row = $result->fetch_assoc()) {
     $rows[] = $row;
+}
+
+$hasMore = count($rows) > $limit;
+if ($hasMore) {
+    array_pop($rows);
+}
+
+header('X-Has-More: ' . ($hasMore ? '1' : '0'));
+if ($totalCount !== null) {
+    header('X-Total-Count: ' . $totalCount);
 }
 
 // ── RENDER HTML ROWS ──────────────────────────────────────────────

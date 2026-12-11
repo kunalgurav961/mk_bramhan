@@ -2,115 +2,17 @@
 session_start();
 require_once 'includes/db.php';
 require_once 'includes/format-helpers.php';
+require_once 'includes/sort-helper.php';
 $conn = getDB();
 
-// Paginated initial load
-$page    = max(1, (int)($_GET['page'] ?? 1));
-$perPage = 50;
-$offset  = ($page - 1) * $perPage;
+// First chunk only; further rows are fetched from search.php as the user scrolls
+$perPage = 30;
 
 $totalCount = (int)$conn->query("SELECT COUNT(*) AS c FROM profiles WHERE status != 'Inactive'")->fetch_assoc()['c'];
 
-// Sort params for initial load
-$allowedSortCols = [
-    'id', 'name', 'birth_year', 'city', 'registration_no',
-    'salary', 'height', 'weight', 'education', 'gender', 'shortlisted', 'jaat', 'gotra',
-    'varn', 'chashma', 'aahar', 'rashi', 'nadi'
-];
-$sortBy  = in_array($_GET['sort_by'] ?? '', $allowedSortCols, true)
-           ? $_GET['sort_by']
-           : 'registration_no';
-// Default list order: birth year, then that year's registration serial.
-$sortDir = strtoupper($_GET['sort_dir'] ?? ($sortBy === 'registration_no' ? 'ASC' : 'DESC')) === 'ASC' ? 'ASC' : 'DESC';
-
-switch ($sortBy) {
-    case 'height':
-        $orderSQL = "ORDER BY (height_ft = 0), (height_ft * 12 + height_in) {$sortDir}, id DESC";
-        break;
-    case 'salary':
-        if ($sortDir === 'ASC') {
-            $orderSQL = "ORDER BY (salary = 0 OR salary IS NULL), salary ASC, id DESC";
-        } else {
-            $orderSQL = "ORDER BY salary DESC, id DESC";
-        }
-        break;
-    case 'birth_year':
-        // Robust chronological sort supporting both 4-digit (2005) and 2-digit (05, 95) years; invalid/empty years go last
-        $yearNormSQL = "CASE
-            WHEN birth_year IS NULL OR birth_year = '' OR birth_year = '0' THEN 0
-            WHEN CAST(birth_year AS UNSIGNED) <= 30 THEN 2000 + CAST(birth_year AS UNSIGNED)
-            WHEN CAST(birth_year AS UNSIGNED) < 100 THEN 1900 + CAST(birth_year AS UNSIGNED)
-            ELSE CAST(birth_year AS UNSIGNED)
-        END";
-        if ($sortDir === 'ASC') {
-            $orderSQL = "ORDER BY ({$yearNormSQL} = 0) ASC, {$yearNormSQL} ASC, id DESC";
-        } else {
-            $orderSQL = "ORDER BY ({$yearNormSQL} = 0) ASC, {$yearNormSQL} DESC, id DESC";
-        }
-        break;
-    case 'weight':
-        if ($sortDir === 'ASC') {
-            $orderSQL = "ORDER BY (weight = 0 OR weight IS NULL), weight ASC, id DESC";
-        } else {
-            $orderSQL = "ORDER BY weight DESC, id DESC";
-        }
-        break;
-    case 'name':
-        $orderSQL = "ORDER BY (name = '' OR name IS NULL), name {$sortDir}, id DESC";
-        break;
-    case 'city':
-        $orderSQL = "ORDER BY (city = '' OR city IS NULL), city {$sortDir}, id DESC";
-        break;
-    case 'education':
-        $orderSQL = "ORDER BY (education = '' OR education IS NULL), education {$sortDir}, id DESC";
-        break;
-    case 'gotra':
-        $orderSQL = "ORDER BY (gotra = '' OR gotra IS NULL), gotra {$sortDir}, id DESC";
-        break;
-    case 'registration_no':
-        $orderSQL = "ORDER BY
-            CASE WHEN registration_no REGEXP '^[0-9]{4}[.][0-9]+$' THEN 0 ELSE 1 END ASC,
-            CAST(SUBSTRING_INDEX(registration_no, '.', 1) AS UNSIGNED) {$sortDir},
-            CAST(SUBSTRING_INDEX(registration_no, '.', -1) AS UNSIGNED) {$sortDir},
-            id {$sortDir}";
-        break;
-    case 'gender':
-        $orderSQL = "ORDER BY gender {$sortDir}, id DESC";
-        break;
-    case 'shortlisted':
-        $orderSQL = "ORDER BY shortlisted {$sortDir}, id DESC";
-        break;
-    case 'jaat':
-        $orderSQL = "ORDER BY (jaat = '' OR jaat IS NULL), jaat {$sortDir}, id DESC";
-        break;
-    case 'varn':
-        $orderSQL = "ORDER BY (
-            CASE
-                WHEN varn IS NULL OR varn = '' THEN 99
-                WHEN LOWER(TRIM(varn)) IN ('gora', 'गोरा') THEN 1
-                WHEN LOWER(TRIM(varn)) IN ('gahu', 'गहू', 'गव्हाळ') THEN 2
-                WHEN LOWER(TRIM(varn)) IN ('sawala', 'सावळा') THEN 3
-                ELSE 99
-            END
-        ) ASC, id DESC";
-        break;
-    case 'chashma':
-        $orderSQL = "ORDER BY chashma {$sortDir}, id DESC";
-        break;
-    case 'aahar':
-        $orderSQL = "ORDER BY (aahar = '' OR aahar IS NULL), aahar {$sortDir}, id DESC";
-        break;
-    case 'rashi':
-        $orderSQL = "ORDER BY (rashi = '' OR rashi IS NULL), rashi {$sortDir}, id DESC";
-        break;
-    case 'nadi':
-        $orderSQL = "ORDER BY (nadi = '' OR nadi IS NULL), nadi {$sortDir}, id DESC";
-        break;
-    case 'id':
-    default:
-        $orderSQL = "ORDER BY id {$sortDir}";
-        break;
-}
+// Sort params for initial load (same rules as search.php, see includes/sort-helper.php)
+[$sortBy, $sortDir] = resolveProfileSort($_GET);
+$orderSQL = buildProfileOrderSQL($sortBy, $sortDir);
 
 $result = $conn->prepare("
     SELECT id, gender, birth_year, name, gotra, height_ft, height_in,
@@ -120,13 +22,15 @@ $result = $conn->prepare("
     FROM   profiles
     WHERE  status != 'Inactive'
     {$orderSQL}
-    LIMIT  ? OFFSET ?
+    LIMIT  ?
 ");
-$result->bind_param('ii', $perPage, $offset);
+$result->bind_param('i', $perPage);
 $result->execute();
 $res      = $result->get_result();
 $profiles = [];
 while ($row = $res->fetch_assoc()) $profiles[] = $row;
+
+$hasMore = count($profiles) < $totalCount;
 ?>
 <!DOCTYPE html>
 <html lang="mr">
@@ -219,6 +123,7 @@ while ($row = $res->fetch_assoc()) $profiles[] = $row;
                     <option value="height" <?= $sortBy === 'height' ? 'selected' : '' ?>>उंची (Height)</option>
                     <option value="weight" <?= $sortBy === 'weight' ? 'selected' : '' ?>>वजन (Weight)</option>
                     <option value="education" <?= $sortBy === 'education' ? 'selected' : '' ?>>शिक्षण (Education)</option>
+                    <option value="gotra" <?= $sortBy === 'gotra' ? 'selected' : '' ?>>गोत्र (Gotra)</option>
                     <option value="city" <?= $sortBy === 'city' ? 'selected' : '' ?>>शहर (City)</option>
                     <option value="gender" <?= $sortBy === 'gender' ? 'selected' : '' ?>>लिंग (Gender)</option>
                     <option value="shortlisted" <?= $sortBy === 'shortlisted' ? 'selected' : '' ?>>शॉर्टलिस्ट (❤)</option>
@@ -271,7 +176,7 @@ while ($row = $res->fetch_assoc()) $profiles[] = $row;
                     </th>
                 </tr>
             </thead>
-            <tbody id="results">
+            <tbody id="results" data-has-more="<?= $hasMore ? '1' : '0' ?>">
                 <?php if (empty($profiles)): ?>
                 <tr>
                     <td colspan="7" style="text-align:center;padding:36px;color:#9ca3af;font-size:13px;">
